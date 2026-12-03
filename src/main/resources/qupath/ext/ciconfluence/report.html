@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CI Confluence results</title>
+<style>
+:root{color-scheme:dark;--bg:#181f20;--card:#222d2d;--line:#3a5250;--accent:#8cdfc0;--muted:#bad0ce}
+*{box-sizing:border-box}body{margin:0 auto;max-width:1280px;padding:22px;color:#e5f4ee;background:var(--bg);font:15px system-ui,Arial,sans-serif}
+h1{font-size:26px;margin:0}h2{font-size:19px;margin:0 0 12px}p{line-height:1.55}.muted{color:var(--muted)}
+header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;margin-bottom:16px}nav{display:flex;gap:12px;flex-wrap:wrap}
+a{color:var(--accent)}.controls{display:flex;flex-wrap:wrap;gap:14px;align-items:end;margin:16px 0}.controls label{display:flex;flex-direction:column;gap:6px;color:var(--muted)}
+select{max-width:390px;background:#1a2222;color:#fff;border:1px solid var(--line);border-radius:5px;padding:6px 9px;font:inherit}
+section{padding:16px;background:var(--card);border:1px solid var(--line);border-radius:8px;margin-bottom:14px}.plots{display:grid;grid-template-columns:repeat(auto-fit,minmax(345px,1fr));gap:14px}
+svg{width:100%;height:auto}.grid{overflow:auto}table{border-collapse:collapse;font-variant-numeric:tabular-nums}thead,tbody th{color:var(--muted)}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}.heat td{min-width:50px;text-align:right;border:2px solid var(--card)}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:11px}.gallery figure{margin:0}.gallery img{width:100%;height:auto;display:block;border-radius:4px}.gallery figcaption{font-size:13px;color:var(--muted);padding:4px 0}
+</style></head>
+<body>
+<header><div><h1>CI Confluence</h1><p class="muted" id="summary"></p></div><nav><a href="confluence-fields.csv">Field CSV</a><a href="confluence-wells.csv">Well CSV</a><a href="growth-curves.svg" id="curve-download">SVG curves</a></nav></header>
+<div class="controls"><label>Plate and replicate<select id="plate"></select></label><label>Well and area unit<select id="well"></select></label><label>Heatmap time point<select id="time"></select></label></div>
+<div class="plots"><section><h2>Confluence over time</h2><div id="curves"></div></section><section><h2>Well coverage</h2><div id="heat" class="grid"></div></section></div>
+<section><h2>Representative field overlays</h2><p class="muted">The green mask shows covered pixels. Darkened pixels are excluded from the measurement.</p><div id="overlays" class="gallery"></div></section>
+<section><h2>Skipped frames and quality flags</h2><div id="flags" class="grid"></div></section>
+<section><h2>Measurement</h2><p>Confluence is the percentage of valid area covered by masks. Well values use the sum of covered area divided by the sum of valid area across measurable fields. Missing measurements remain blank. Calibrated and uncalibrated areas are reported separately.</p><p id="method" class="muted"></p></section>
+<script type="application/json" id="data">%%REPORT%%</script>
+<script>
+const report=JSON.parse(document.getElementById('data').textContent);
+const $=id=>document.getElementById(id);
+const palette=['#8cdfc0','#b9acfa','#ffc097','#9bd9fb','#f2a0c6','#c9df8b','#dad9ef','#e9d9a1'];
+const plateKey=x=>JSON.stringify([x.plate,x.plateSource,x.replicate]);
+const wellKey=x=>JSON.stringify([x.well,x.unit]);
+const fmt=x=>x==null?'—':Number(x).toLocaleString(undefined,{maximumFractionDigits:2});
+const finite=x=>typeof x==='number'&&Number.isFinite(x);
+const plateName=x=>x.plate+(x.replicate?' · Replicate '+x.replicate:'');
+const element=(name,value)=>{const e=document.createElement(name);if(value!=null)e.textContent=value;return e};
+function options(control,entries){const old=control.value;control.replaceChildren();for(const [key,value] of entries){const opt=element('option',value);opt.value=key;control.append(opt)}if(entries.some(e=>e[0]===old))control.value=old}
+function table(root,headers,rows,heat=false){root.replaceChildren();if(!rows.length){root.textContent='No data.';return}const table=element('table');if(heat)table.className='heat';const header=table.createTHead().insertRow();headers.forEach(h=>header.append(element('th',h)));const body=table.createTBody();rows.forEach(row=>{const tr=body.insertRow();row.forEach(item=>{const spec=typeof item==='object'&&item!==null?item:{text:item};const cell=tr.insertCell();cell.textContent=spec.text;if(spec.color)cell.style.background=spec.color;if(spec.title)cell.title=spec.title})});root.append(table)}
+const measured=report.fields.filter(x=>finite(x.percent));
+$('summary').textContent=`${measured.length} measured frames · ${report.fields.length-measured.length} skipped · ${measured.filter(x=>x.flag).length} with quality flags`;
+$('method').textContent='Method '+report.settings.method.toLowerCase().replaceAll('_',' ')+' · Downsample '+report.settings.downsample+' · Reference time point '+report.settings.roiFrame;
+$('curve-download').hidden=!measured.length;
+const plates=new Map(report.fields.map(f=>[plateKey(f.sample),plateName(f.sample)]));
+options($('plate'),[...plates]);
+function chosen(){return report.wells.filter(w=>plateKey(w)===$('plate').value)}
+function update(){const wells=chosen();const available=new Map(wells.map(w=>[wellKey(w),w.well+(w.unit?' · '+w.unit:'')]));options($('well'),[['','All wells'],...available]);const times=[...new Set(wells.map(w=>w.t))].sort((a,b)=>a-b);options($('time'),times.map(t=>[String(t),'Time '+t]));render()}
+function render(){const wells=chosen(), fields=report.fields.filter(f=>plateKey(f.sample)===$('plate').value), selection=$('well').value;
+  const selected=wells.filter(w=>!selection||wellKey(w)===selection);
+  drawCurves(selected);drawHeat(selected.filter(w=>String(w.t)===$('time').value));drawOverlays(fields,selection);
+  table($('flags'),['Well','Field','Time','Status','Details'],fields.filter(f=>f.flag).map(f=>[
+    f.sample.well,f.sample.field,'T'+f.t,finite(f.percent)?'Warning':'Skipped',f.flag]));
+}
+function drawCurves(wells){const root=$('curves');root.replaceChildren();const values=wells.filter(w=>finite(w.percent));if(!values.length){root.textContent='No measurable time points.';return}
+  const calibrated=values.every(w=>finite(w.hours)), x=w=>calibrated?w.hours:w.t;
+  const xmin=Math.min(...values.map(x)), xmax=Math.max(...values.map(x));const px=v=>50+525*(v-xmin)/(xmax-xmin||1), py=v=>235-215*v/100;
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 610 280');root.append(svg);
+  const shape=(tag,attrs,text)=>{const e=document.createElementNS(svg.namespaceURI,tag);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);if(text)e.textContent=text;svg.append(e);return e};
+  for(let y=0;y<=100;y+=20){shape('path',{d:`M50 ${py(y)}h525`,stroke:'#385552'});shape('text',{x:40,y:py(y)+4,'text-anchor':'end',fill:'#b7d1cd','font-size':11},y+'%')}
+  for(let i=0;i<5;i++){const value=xmin+(xmax-xmin)*i/4;shape('text',{x:px(value),y:252,'text-anchor':'middle',fill:'#b7d1cd','font-size':11},fmt(value));if(xmin===xmax)break}
+  shape('text',{x:312,y:271,'text-anchor':'middle',fill:'#b7d1cd','font-size':12},calibrated?'Acquisition time (h)':'Time point (1-based)');
+  const groups=new Map();for(const w of values){const key=wellKey(w);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(w)}
+  let k=0;for(const rows of groups.values()){rows.sort((a,b)=>x(a)-x(b));const color=palette[k++%palette.length];let previous=-2, data='';
+    for(const w of rows){data+=(w.t===previous+1?'L':'M')+px(x(w))+' '+py(w.percent)+' ';previous=w.t;const dot=shape('circle',{cx:px(x(w)),cy:py(w.percent),r:3,fill:color});const tip=document.createElementNS(svg.namespaceURI,'title');tip.textContent=w.well+' · T'+w.t+' · '+fmt(w.percent)+'%';dot.append(tip)}
+    shape('path',{d:data,fill:'none',stroke:color,'stroke-width':2});
+  }
+}
+function drawHeat(wells){const root=$('heat');const plate=wells.map(w=>[w,/^([A-Z]+)0*(\d+)$/i.exec(w.well)]);
+  if(plate.length&&plate.every(([,id])=>id)&&new Set(wells.map(w=>w.well)).size===wells.length){const rows=[...new Set(plate.map(([,id])=>id[1]))].sort((a,b)=>a.length-b.length||a.localeCompare(b)), columns=[...new Set(plate.map(([,id])=>Number(id[2])))].sort((a,b)=>a-b);const positions=new Map(plate.map(([w,id])=>[id[1]+':'+Number(id[2]),w]));
+    table(root,['',...columns],rows.map(row=>[row,...columns.map(column=>{const w=positions.get(row+':'+column);return finite(w?.percent)?{text:fmt(w.percent)+'%',color:`hsl(160,${25+w.percent*.42}%,${23+w.percent*.22}%)`,title:`${w.well} · ${w.fields} measured fields · ${w.skipped} skipped`}:{text:'—'}})]),true);
+  }else table(root,['Well','Coverage','Area unit','Measured fields','Skipped fields'],wells.map(w=>[w.well,finite(w.percent)?fmt(w.percent)+'%':'—',w.unit,w.fields,w.skipped]));
+}
+function drawOverlays(fields,selection){const root=$('overlays');root.replaceChildren();const well=selection?JSON.parse(selection)[0]:null;const refs=fields.filter(f=>f.overlay&&(!well||well===f.sample.well));
+  for(const f of refs){const figure=element('figure');const img=element('img');img.loading='lazy';img.src=f.overlay;img.alt=f.sample.image+' · T'+f.t;figure.append(img,element('figcaption',f.sample.well+' · '+(f.sample.field?'Field '+f.sample.field+' · ':'')+'T'+f.t+' · '+fmt(f.percent)+'%'));root.append(figure)}if(!refs.length)root.textContent='No preview overlays.';
+}
+$('plate').addEventListener('change',update);$('well').addEventListener('change',render);$('time').addEventListener('change',render);update();
+</script></body></html>
