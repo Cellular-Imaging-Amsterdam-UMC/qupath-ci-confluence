@@ -167,7 +167,7 @@ final class ConfluenceDialogs {
     private static HBox heading(String name) {
         var title = new Label(name);
         title.setStyle("-fx-font-size: 19px; -fx-font-weight: bold;");
-        var header = new HBox(8, icon(29), title);
+        var header = new HBox(8, icon(29), title, CiGuide.help());
         header.setAlignment(Pos.CENTER_LEFT);
         return header;
     }

@@ -15,6 +15,7 @@ public final class CIConfluenceExtension implements QuPathExtension {
         var action = new MenuItem("Measure confluence…", ConfluenceDialogs.icon(18));
         action.setOnAction(event -> ConfluenceDialogs.runStandalone(gui));
         menu.getItems().add(action);
+        CiGuide.install(gui, menu);
     }
 
     @Override public String getName() { return "CI Confluence"; }

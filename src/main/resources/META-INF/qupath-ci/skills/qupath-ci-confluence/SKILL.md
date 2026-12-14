@@ -14,3 +14,9 @@ Settings `method` accepts `TEXTURE`, `PIXEL_CLASSIFIER` or `CELLS`. For label-fr
 Open Results to inspect curves, plate coverage, overlays and skipped frames. Preserve well, field, replicate and calibrated time when interpreting curves. Use the covered area divided by the summed valid area at well level. Confluence is an area fraction. Use cell counts or appropriate labels for proliferation or viability endpoints.
 
 The user starts HCS plate workflows in the QuPath GUI after checking the selected wells. Follow the workflow skill's image-count rule for any other AI-triggered run.
+
+## Reference
+
+https://cellular-imaging-amsterdam-umc.github.io/qupath-ci-catalog/extensions.html#confluence
+
+- CONFLUENCE (IMAGES, OBJECTS → IMAGES, RESULTS) https://cellular-imaging-amsterdam-umc.github.io/qupath-ci-catalog/workflow.html#step-confluence
