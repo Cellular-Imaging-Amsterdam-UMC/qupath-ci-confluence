@@ -53,6 +53,37 @@ public final class ConfluenceSmoke {
             }
         }
 
+        // Force seams in both directions. The classifier and ROI cross x=512 and y=512.
+        var large=new BufferedImage(1093,787,BufferedImage.TYPE_BYTE_GRAY);
+        for(int y=0;y<large.getHeight();y++)for(int x=0;x<large.getWidth();x++)
+            large.getRaster().setSample(x,y,0,x>=512 && x<1024?200:20);
+        try(var src=new WrappedBufferedImageServer("seams",large,List.of(ImageChannel.getInstance("Phase",0xffffff)))){
+            var img=new ImageData<>(src);
+            var cfg=new JsonObject();cfg.addProperty("downsample",1);cfg.addProperty("method","CELLS");
+            var body=ROIs.createRectangleROI(420,425,245,206,plane);
+            img.getHierarchy().addObject(PathObjects.createCellObject(body,null,null));
+            var mask=Files.createTempDirectory(Path.of(args[0]),"mask-").resolve("mask.png");
+            try(var engine=new ConfluenceMasks(img,null,ConfluenceSettings.read(cfg))){
+                var result=engine.measure(0,()->false,mask);
+                check(result.samples()==1093L*787 && result.occupied()==245L*206,"Seam-crossing cell");
+                var raster=javax.imageio.ImageIO.read(mask.toFile()).getRaster();
+                for(int y=0;y<787;y++)for(int x=0;x<1093;x++)
+                    check(raster.getSample(x,y,0)==(x>=420 && x<665 && y>=425 && y<631 ? 255 : 0),"Streamed PNG");
+            }
+            cfg.addProperty("method","TEXTURE");
+            try(var engine=new ConfluenceMasks(img,null,ConfluenceSettings.read(cfg))){
+                var result=engine.measure(0,()->false);
+                check(result.occupied()>0 && result.occupied()%787==0,"Texture at both vertical seams");
+                check(result.focus()>0,"Global focus includes seam neighbours");
+            }
+            var inside=PathClass.fromString("Foreground");
+            var threshold=PixelClassifiers.createThresholdClassifier(src.getPixelCalibration(),0,100,PathClass.fromString("Background"),inside);
+            cfg.addProperty("method","PIXEL_CLASSIFIER");cfg.addProperty("foreground","Foreground");cfg.addProperty("classifier","Threshold");
+            try(var engine=new ConfluenceMasks(img,threshold,ConfluenceSettings.read(cfg))){
+                check(engine.measure(0,()->false).occupied()==512L*787,"Classifier across both seams");
+            }
+        }
+
         var a = new ConfluenceRun.Sample("1", "Field 1", "Plate", "source", "1", "A01", "1", "CTL");
         var b = new ConfluenceRun.Sample("2", "Field 2", "Plate", "source", "1", "A01", "2", "CTL");
         var c = new ConfluenceRun.Sample("3", "Field 3", "Plate", "other", "2", "A01", "1", "CTL");
@@ -72,7 +103,7 @@ public final class ConfluenceSmoke {
 
     private static ConfluenceRun.Field field(ConfluenceRun.Sample sample, Integer covered, Integer area) {
         return new ConfluenceRun.Field(sample, 2, 1.5, 1, "Phase contrast", 64, 64,
-                covered, area, covered == null ? null : covered.doubleValue(), area == null ? null : area.doubleValue(),
+                covered==null?null:covered.longValue(),area==null?null:area.longValue(), covered == null ? null : covered.doubleValue(), area == null ? null : area.doubleValue(),
                 area == null ? "" : "um2", area == null ? null : 100.0 * covered / area,
                 1.0, area == null ? "Missing frame" : "", null, null);
     }

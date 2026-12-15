@@ -20,22 +20,26 @@ import java.util.function.Predicate;
 
 final class ConfluenceMasks implements AutoCloseable {
     private static final int MAX_RAW_PIXELS = 16_000_000;
-    private static final int MAX_GRID_PIXELS = 8_000_000;
+    private static final int TILE = 512;
 
     record Grid(int width, int height, int nativeWidth, int nativeHeight) {
         int samples() { return width * height; }
         double pixelWeight() { return (double)nativeWidth / width * nativeHeight / height; }
     }
-    record Frame(Grid grid, float[] pixels, byte[] foreground, byte[] valid, int occupied, int samples, double focus) {}
+    record Frame(Grid grid, Grid preview, float[] pixels, byte[] foreground, byte[] valid, long occupied, long samples, double focus) {}
 
     private final ImageData<BufferedImage> image;
     private final ImageServer<BufferedImage> server;
     private final ImageServer<BufferedImage> classifier;
     private final ConfluenceSettings options;
-    private final Grid grid;
+    private final Grid full;
+    private Grid grid;
+    private int ox,oy;
+    private double floor;
+    private org.locationtech.jts.index.strtree.STRtree objects;
     private final int band;
     private final int classIndex;
-    private final byte[] valid;
+    private byte[] valid;
     private final float[] kernel;
 
     ConfluenceMasks(ImageData<BufferedImage> image, PixelClassifier model, ConfluenceSettings options) throws IOException {
@@ -48,9 +52,7 @@ final class ConfluenceMasks implements AutoCloseable {
         band = channel();
         var width = Math.ceilDiv(server.getWidth(), options.downsample());
         var height = Math.ceilDiv(server.getHeight(), options.downsample());
-        if ((long) width * height > MAX_GRID_PIXELS) throw new IOException("Increase the downsample for this image.");
-        grid = new Grid(width, height, server.getWidth(), server.getHeight());
-        valid = validMask();
+        full = new Grid(width, height, server.getWidth(), server.getHeight());
         kernel = kernel(options.sigma());
         var prepared = model == null ? null : PixelClassifierTools.createPixelClassificationServer(image, model);
         try {
@@ -87,62 +89,125 @@ final class ConfluenceMasks implements AutoCloseable {
     }
 
     Frame measure(int t, BooleanSupplier cancelled) throws IOException {
+        return measure(t,cancelled,null);
+    }
+
+    Frame measure(int t,BooleanSupplier cancelled,java.nio.file.Path mask) throws IOException {
+        return measure(t,cancelled,mask,p->{});
+    }
+
+    Frame measure(int t,BooleanSupplier cancelled,java.nio.file.Path mask,java.util.function.DoubleConsumer progress) throws IOException {
         check(cancelled);
         var missing = image.getProperty("Incucyte missing planes");
         var code = switch (channelName()) { case "Phase contrast" -> "PH"; case "Green" -> "C1"; case "Red" -> "C2"; default -> channelName(); };
         if (missing instanceof String text && java.util.regex.Pattern.compile("(?:^|, )T" + (t + 1)
                 + " \\([^)]*\\) " + java.util.regex.Pattern.quote(code) + "(?:, |$)").matcher(text).find())
             throw new IOException("Missing acquisition for " + channelName());
-        var pixels = readPixels(t, cancelled);
-        byte[] foreground = switch (options.method()) {
-            case TEXTURE -> texture(pixels, cancelled);
-            case PIXEL_CLASSIFIER -> classify(t, cancelled);
-            case CELLS -> cells(t);
-        };
-        int occupied = 0, samples = 0;
-        for (int i = 0; i < valid.length; i++) {
-            if (valid[i] == 0) { foreground[i] = 0; continue; }
-            samples++;
-            if (foreground[i] != 0) occupied++;
+        int w=full.width(),h=full.height();
+        double ratio=Math.min(1.0,960.0/Math.max(w,h));
+        var preview=new Grid(Math.max(1,(int)Math.round(w*ratio)),Math.max(1,(int)Math.round(h*ratio)),w,h);
+        float[] pv=new float[preview.samples()];
+        byte[] fg=new byte[pv.length],ok=new byte[pv.length];
+        long occupied=0,samples=0;
+        var focus=new Focus();
+        int halo=options.method()==ConfluenceSettings.Method.TEXTURE?Math.max(1,kernel.length/2):1;
+        int rows=mask==null?TILE:Math.max(1,Math.min(TILE,16_777_216/w));
+        floor=server.getPixelType().getUpperBound().doubleValue()*.06;
+        // The relative floor for floating point must be identical across all tiles.
+        boolean needPeak=server.getPixelType().isFloatingPoint() && options.method()==ConfluenceSettings.Method.TEXTURE;
+        if(needPeak)floor=1e-12;
+        try(var png=mask==null?null:new MaskWriter(mask,w,h)){
+            for(int pass=needPeak?0:1;pass<=1;pass++){
+                for(int y=0;y<h;){
+                    int bottom=y+Math.min(rows,h-y);
+                    byte[] stripe=pass==1 && png!=null?new byte[Math.multiplyExact(w,bottom-y)]:null;
+                    for(int x=0;x<w;){
+                        check(cancelled);
+                        int right=x+Math.min(TILE,w-x);
+                        ox=Math.max(0,x-halo);oy=Math.max(0,y-halo);
+                        int tw=right+Math.min(halo,w-right)-ox,th=bottom+Math.min(halo,h-bottom)-oy;
+                        grid=new Grid(tw,th,full.nativeWidth(),full.nativeHeight());
+                        var pixels=readPixels(t,cancelled);
+                        if(pass==0){
+                            for(float value:pixels)floor=Math.max(floor,.06*Math.abs(value));
+                            x=right;continue;
+                        }
+                        valid=validMask();
+                        byte[] foreground=switch(options.method()){
+                            case TEXTURE -> texture(pixels,cancelled);
+                            case PIXEL_CLASSIFIER -> classify(t,cancelled);
+                            case CELLS -> cells(t);
+                        };
+                        for(int gy=y;gy<bottom;gy++){
+                            int i=(gy-oy)*tw+x-ox;
+                            for(int gx=x;gx<right;gx++,i++){
+                                if(valid[i]==0)continue;
+                                samples++;
+                                if(foreground[i]!=0){
+                                    occupied++;
+                                    if(stripe!=null)stripe[(gy-y)*w+gx]=(byte)255;
+                                }
+                                if(gx>0 && gy>0 && gx<w-1 && gy<h-1 && valid[i-1]!=0 && valid[i+1]!=0
+                                        && valid[i-tw]!=0 && valid[i+tw]!=0)focus.add(pixels,i,tw);
+                            }
+                        }
+                        // Each thumbnail pixel is sampled once from its global source coordinate.
+                        for(int py=(int)Math.ceilDiv((long)y*preview.height(),h);py<preview.height();py++){
+                            int gy=(int)((long)py*h/preview.height());if(gy>=bottom)break;
+                            for(int px=(int)Math.ceilDiv((long)x*preview.width(),w);px<preview.width();px++){
+                                int gx=(int)((long)px*w/preview.width());if(gx>=right)break;
+                                int i=(gy-oy)*tw+gx-ox,j=py*preview.width()+px;
+                                pv[j]=pixels[i];fg[j]=foreground[i];ok[j]=valid[i];
+                            }
+                        }
+                        x=right;
+                    }
+                    if(stripe!=null)png.rows(stripe);
+                    y=bottom;
+                    progress.accept(needPeak?(pass+(double)y/h)/2.0:(double)y/h);
+                }
+            }
+            if(samples==0)throw new IOException("No valid pixels in the measurement region.");
+            if(png!=null)png.finish();
         }
-        if (samples == 0) throw new IOException("No valid pixels in the measurement region.");
-        return new Frame(grid, pixels, foreground, valid, occupied, samples, focus(pixels));
+        return new Frame(full,preview,pv,fg,ok,occupied,samples,focus.value());
     }
 
     private float[] readPixels(int t, BooleanSupplier cancelled) throws IOException {
-        // Box average native microscopy fields before computing texture, matching the pilot sampling grid.
-        boolean nativePixels = (long) server.getWidth() * server.getHeight() <= MAX_RAW_PIXELS;
-        double scale = nativePixels ? 1 : options.downsample();
-        var raster = read(server, scale, t).getRaster();
-        int width = raster.getWidth(), height = raster.getHeight();
-        if (band >= raster.getNumBands()) throw new IOException("Channel metadata differs from image pixels.");
-        var pixels = new float[grid.samples()];
-        for (int y = 0; y < grid.height(); y++) {
-            if (y % 32 == 0) check(cancelled);
-            int y0 = y * height / grid.height();
-            int y1 = Math.min(height, Math.max(y0 + 1, (y + 1) * height / grid.height()));
-            for (int x = 0; x < grid.width(); x++) {
-                int x0 = x * width / grid.width();
-                int x1 = Math.min(width, Math.max(x0 + 1, (x + 1) * width / grid.width()));
-                double sum = 0;
-                int n = 0;
-                for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) {
-                    var value = raster.getSampleDouble(xx, yy, band);
-                    if (Double.isFinite(value)) { sum += value; n++; }
+        boolean nativePixels=(long)full.nativeWidth()*full.nativeHeight()<=MAX_RAW_PIXELS;
+        var raster=read(server,nativePixels?1:options.downsample(),t).getRaster();
+        int width=raster.getWidth(),height=raster.getHeight();
+        if(band>=raster.getNumBands())throw new IOException("Channel metadata differs from image pixels.");
+        var pixels=new float[grid.samples()];
+        int startX=(int)((long)ox*full.nativeWidth()/full.width());
+        int startY=(int)((long)oy*full.nativeHeight()/full.height());
+        for(int y=0;y<grid.height();y++){
+            if(y%32==0)check(cancelled);
+            int y0=nativePixels?(int)((long)(y+oy)*full.nativeHeight()/full.height())-startY:Math.min(height-1,y);
+            int y1=nativePixels?(int)((long)(y+oy+1)*full.nativeHeight()/full.height())-startY:y0+1;
+            for(int x=0;x<grid.width();x++){
+                int x0=nativePixels?(int)((long)(x+ox)*full.nativeWidth()/full.width())-startX:Math.min(width-1,x);
+                int x1=nativePixels?(int)((long)(x+ox+1)*full.nativeWidth()/full.width())-startX:x0+1;
+                double sum=0;int n=0;
+                for(int yy=y0;yy<y1;yy++)for(int xx=x0;xx<x1;xx++){
+                    double value=raster.getSampleDouble(xx,yy,band);
+                    if(Double.isFinite(value)){sum+=value;n++;}
                 }
-                if (n == 0) throw new IOException("Non-finite image pixels on the measurement grid.");
-                pixels[y * grid.width() + x] = (float) (sum / n);
+                if(n==0)throw new IOException("Non-finite image pixels on the measurement grid.");
+                pixels[y*grid.width()+x]=(float)(sum/n);
             }
         }
         return pixels;
     }
 
-    private BufferedImage read(ImageServer<BufferedImage> target, double scale, int t) throws IOException {
-        if (t >= target.nTimepoints() || options.z() > target.nZSlices()) throw new IOException("Missing classified plane.");
-        var region = target.readRegion(RegionRequest.createInstance(target.getPath(), scale, 0, 0,
-                target.getWidth(), target.getHeight(), options.z() - 1, t));
-        if (region == null) throw new IOException("Image server returned no pixels.");
-        return region;
+    private BufferedImage read(ImageServer<BufferedImage> target,double scale,int t)throws IOException{
+        if(t>=target.nTimepoints()||options.z()>target.nZSlices())throw new IOException("Missing classified plane.");
+        int left=(int)((long)ox*full.nativeWidth()/full.width()),top=(int)((long)oy*full.nativeHeight()/full.height());
+        int right=(int)((long)(ox+grid.width())*full.nativeWidth()/full.width());
+        int bottom=(int)((long)(oy+grid.height())*full.nativeHeight()/full.height());
+        var result=target.readRegion(RegionRequest.createInstance(target.getPath(),scale,left,top,right-left,bottom-top,options.z()-1,t));
+        if(result==null)throw new IOException("Image server returned no pixels.");
+        return result;
     }
 
     private byte[] texture(float[] pixels, BooleanSupplier cancelled) {
@@ -151,12 +216,6 @@ final class ConfluenceMasks implements AutoCloseable {
         for (int i = 0; i < pixels.length; i++) squared[i] = pixels[i] * pixels[i];
         var secondMoment = smooth(squared, cancelled);
         var result = new byte[pixels.length];
-        double floor = server.getPixelType().getUpperBound().doubleValue() * .06;
-        if (server.getPixelType().isFloatingPoint()) {
-            double peak = 0;
-            for (float pixel : pixels) peak = Math.max(peak, Math.abs(pixel));
-            floor = Math.max(1e-12, peak * .06);
-        }
         double threshold2 = options.threshold() * options.threshold();
         for (int i = 0; i < result.length; i++) {
             double mean = firstMoment[i];
@@ -190,9 +249,22 @@ final class ConfluenceMasks implements AutoCloseable {
     }
 
     private byte[] cells(int t) {
-        Collection<PathObject> candidates = options.cellClass().isEmpty() ? image.getHierarchy().getCellObjects()
-                : image.getHierarchy().getFlattenedObjectList(null);
-        return rasterize(candidates, t, object -> options.cellClass().isEmpty() || classMatches(object, options.cellClass()));
+        if(objects==null){
+            objects=new org.locationtech.jts.index.strtree.STRtree();
+            var candidates=options.cellClass().isEmpty()?image.getHierarchy().getCellObjects()
+                    :image.getHierarchy().getFlattenedObjectList(null);
+            for(var object:candidates){
+                var r=object.getROI();
+                if(r!=null && r.isArea() && (options.cellClass().isEmpty()||classMatches(object,options.cellClass())))
+                    objects.insert(new org.locationtech.jts.geom.Envelope(r.getBoundsX(),r.getBoundsX()+r.getBoundsWidth(),
+                            r.getBoundsY(),r.getBoundsY()+r.getBoundsHeight()),object);
+            }
+        }
+        double sx=(double)full.nativeWidth()/full.width(),sy=(double)full.nativeHeight()/full.height();
+        var box=new org.locationtech.jts.geom.Envelope(ox*sx,(ox+grid.width())*sx,oy*sy,(oy+grid.height())*sy);
+        var local=new ArrayList<PathObject>();
+        objects.query(box,o->local.add((PathObject)o));
+        return rasterize(local,t,object->true);
     }
 
     private byte[] validMask() throws IOException {
@@ -218,7 +290,8 @@ final class ConfluenceMasks implements AutoCloseable {
         var bitmap = new BufferedImage(grid.width(), grid.height(), BufferedImage.TYPE_BYTE_GRAY);
         var graphics = bitmap.createGraphics();
         try {
-            graphics.scale((double) grid.width() / grid.nativeWidth(), (double) grid.height() / grid.nativeHeight());
+            graphics.translate(-ox,-oy);
+            graphics.scale((double) full.width() / full.nativeWidth(), (double) full.height() / full.nativeHeight());
             graphics.setColor(Color.WHITE);
             for (var object : objects) if (onPlane(object, t) && filter.test(object)) graphics.fill(RoiTools.getShape(object.getROI()));
         } finally { graphics.dispose(); }
@@ -280,21 +353,18 @@ final class ConfluenceMasks implements AutoCloseable {
         return result;
     }
 
-    private double focus(float[] pixels) {
-        int width = grid.width(), height = grid.height();
-        double sum = 0, squares = 0, lap = 0, lapSquares = 0;
-        int count = 0;
-        for (int y = 1; y < height - 1; y++) for (int x = 1; x < width - 1; x++) {
-            int i = y * width + x;
-            if (valid[i] == 0 || valid[i - 1] == 0 || valid[i + 1] == 0 || valid[i - width] == 0 || valid[i + width] == 0) continue;
-            double value = pixels[i];
-            double edge = pixels[i-1] + pixels[i+1] + pixels[i-width] + pixels[i+width] - 4 * value;
-            sum += value; squares += value * value;
-            lap += edge; lapSquares += edge * edge;
-            count++;
+    private static final class Focus {
+        double sum,squares,lap,lapSquares;
+        long count;
+        void add(float[] pixels,int i,int width){
+            double value=pixels[i];
+            double edge=pixels[i-1]+pixels[i+1]+pixels[i-width]+pixels[i+width]-4*value;
+            sum+=value;squares+=value*value;lap+=edge;lapSquares+=edge*edge;count++;
         }
-        double variance = squares * count - sum * sum;
-        return variance > 0 ? Math.max(0, (lapSquares * count - lap * lap) / variance) : 0;
+        double value(){
+            double variance=squares*count-sum*sum;
+            return variance>0?Math.max(0,(lapSquares*count-lap*lap)/variance):0;
+        }
     }
 
     static void check(BooleanSupplier cancelled) {

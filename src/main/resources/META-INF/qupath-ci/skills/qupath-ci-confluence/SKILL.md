@@ -20,3 +20,5 @@ The user starts HCS plate workflows in the QuPath GUI after checking the selecte
 https://cellular-imaging-amsterdam-umc.github.io/qupath-ci-catalog/extensions.html#confluence
 
 - CONFLUENCE (IMAGES, OBJECTS → IMAGES, RESULTS) https://cellular-imaging-amsterdam-umc.github.io/qupath-ci-catalog/workflow.html#step-confluence
+
+Large grids are measured in 512-sample tiles, with neighbouring samples for the Gaussian and focus operators. Only tile interiors contribute to the totals. Counts are 64-bit. Optional PNG masks stream at the requested grid resolution. The small preview is for display only. Choose downsample 1 for full resolution. Larger values trade spatial resolution for speed.

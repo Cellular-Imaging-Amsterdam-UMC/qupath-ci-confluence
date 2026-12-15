@@ -38,7 +38,7 @@ final class ConfluenceRun {
         }
     }
     record Field(Sample sample, int t, Double hours, int z, String channel, int gridWidth, int gridHeight,
-                 Integer occupied, Integer valid, Double coveredArea, Double validArea, String unit,
+                 Long occupied, Long valid, Double coveredArea, Double validArea, String unit,
                  Double percent, Double focus, String flag, String overlay, String mask) {
         boolean measured() { return percent != null; }
     }
@@ -121,7 +121,14 @@ final class ConfluenceRun {
                 progress.accept((double)(t - first) / selected, sample.image() + " · Time " + t);
                 var hours = hours(calibration, t);
                 ConfluenceMasks.Frame frame;
-                try { frame = masks.measure(t - 1, cancelled); }
+                var stem = String.format(Locale.ROOT, "z%03d-t%04d", options.z(), t);
+                if(options.masks())Files.createDirectories(directory);
+                var maskPath=options.masks()?directory.resolve(stem+"-mask.png"):null;
+                final int current=t;
+                try {
+                    frame = masks.measure(t - 1, cancelled,maskPath,part->progress.accept(
+                            (current-first+part)/selected,sample.image()+" · Time "+current+" · "+Math.round(100*part)+"%"));
+                }
                 catch (IOException error) { rows.add(skipped(sample, t, hours, options, masks.channelName(), message(error))); continue; }
                 var grid = frame.grid();
                 var tags = new ArrayList<String>();
@@ -135,16 +142,13 @@ final class ConfluenceRun {
                 String overlay = null, mask = null;
                 if (options.masks() || thumbnails.contains(t)) {
                     Files.createDirectories(directory);
-                    var stem = String.format(Locale.ROOT, "z%03d-t%04d", options.z(), t);
                     if (thumbnails.contains(t)) {
                         var path = directory.resolve(stem + "-overlay.png");
                         writeOverlay(frame, path);
                         overlay = relative(output, path);
                     }
                     if (options.masks()) {
-                        var path = directory.resolve(stem + "-mask.png");
-                        writeMask(frame, path);
-                        mask = relative(output, path);
+                        mask = relative(output, maskPath);
                     }
                 }
                 rows.add(new Field(sample, t, hours, options.z(), masks.channelName(), grid.width(), grid.height(),
@@ -193,16 +197,8 @@ final class ConfluenceRun {
         return output;
     }
 
-    private static void writeMask(ConfluenceMasks.Frame frame, Path path) throws IOException {
-        var grid = frame.grid();
-        var image = new BufferedImage(grid.width(), grid.height(), BufferedImage.TYPE_BYTE_GRAY);
-        var data = ((DataBufferByte)image.getRaster().getDataBuffer()).getData();
-        for (int i = 0; i < data.length; i++) data[i] = frame.foreground()[i] == 0 ? 0 : (byte) 255;
-        ImageIO.write(image, "png", path.toFile());
-    }
-
     static BufferedImage overlay(ConfluenceMasks.Frame frame, int maxWidth) {
-        var grid = frame.grid();
+        var grid = frame.preview();
         double ratio = Math.min(1, (double) maxWidth / grid.width());
         int width = Math.max(1, (int) Math.round(grid.width() * ratio));
         int height = Math.max(1, (int) Math.round(grid.height() * ratio));
